@@ -189,7 +189,9 @@ class TerminalWindow: NSWindow {
             return
         }
 
+        trackBackAndForth(event)
         super.sendEvent(event)
+        if event.type == .leftMouseUp { finishBackAndForth(event) }
     }
 
     override func close() {
@@ -270,6 +272,84 @@ class TerminalWindow: NSWindow {
         }
 
         super.removeTitlebarAccessoryViewController(at: index)
+    }
+
+    // MARK: Tab auto back and forth
+
+    /// A click on the selected tab, for `tab-auto-back-and-forth`: the tab to switch back to, and the
+    /// tabs as they were when the click started.
+    private struct BackAndForthClick {
+        let selected: NSWindow
+        let previous: NSWindow
+        let tabs: [NSWindow]
+        let timestamp: TimeInterval
+        let location: NSPoint
+    }
+
+    /// The click on the selected tab that is waiting for the mouse-up. AppKit sends the mouse-up to
+    /// whichever tab window it likes, so this is shared by all of them.
+    private static var pendingBackAndForth: BackAndForthClick?
+
+    /// A press that lasts longer than this is a drag, not a click. AppKit lifts the tab out of the
+    /// bar to move it after about two seconds.
+    private static let backAndForthMaxPress: TimeInterval = 1.0
+
+    /// A mouse that moves farther than this, in points, is dragging the tab, not clicking it.
+    private static let backAndForthMaxMove: CGFloat = 4
+
+    /// With `tab-auto-back-and-forth`, a click on the selected tab switches to the previously active tab.
+    /// AppKit only acts on a click on a tab when the button comes up, or when a drag starts.
+    /// So a mouse-down only notes the click here, and `finishBackAndForth` acts on the mouse-up.
+    private func trackBackAndForth(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            Self.pendingBackAndForth = nil
+            let point = convertPoint(toScreen: event.locationInWindow)
+            guard event.clickCount == 1,
+                  (NSApp.delegate as? AppDelegate)?.ghostty.config.tabAutoBackAndForth == true,
+                  let tabbedWindows,
+                  let selected = tabGroup?.selectedWindow,
+                  let clicked = tabIndex(atScreenPoint: point),
+                  tabbedWindows[safe: clicked] === selected,
+                  let previous = terminalController?.lastActiveTab()
+            else { return }
+            Self.pendingBackAndForth = .init(
+                selected: selected,
+                previous: previous,
+                tabs: tabbedWindows,
+                timestamp: event.timestamp,
+                location: point)
+
+        case .leftMouseDragged:
+            guard let click = Self.pendingBackAndForth else { return }
+            let point = convertPoint(toScreen: event.locationInWindow)
+            if hypot(point.x - click.location.x, point.y - click.location.y) > Self.backAndForthMaxMove {
+                Self.pendingBackAndForth = nil
+            }
+
+        default:
+            break
+        }
+    }
+
+    /// Switch to the previous tab after the mouse-up, once AppKit has handled it.
+    /// AppKit selects the clicked tab on mouse-up, so switching any sooner gets undone.
+    /// If the press was long, or the tabs or the selection changed, it was a drag, so do nothing.
+    private func finishBackAndForth(_ event: NSEvent) {
+        guard let click = Self.pendingBackAndForth else { return }
+        Self.pendingBackAndForth = nil
+        let held = event.timestamp - click.timestamp
+        guard held <= Self.backAndForthMaxPress else { return }
+
+        // Wait one turn of the run loop, so AppKit's own handling of the click is done first.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.tabGroup?.selectedWindow === click.selected,
+                  let tabbedWindows = self.tabbedWindows,
+                  tabbedWindows.elementsEqual(click.tabs, by: ===)
+            else { return }
+            click.previous.makeKeyAndOrderFront(nil)
+        }
     }
 
     // MARK: Tab Bar

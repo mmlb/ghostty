@@ -303,6 +303,11 @@ pub const Window = extern struct {
         /// setup by `setup-menu`.
         context_menu_page: ?*adw.TabPage = null,
 
+        /// The already-selected tab page that a primary click in the tab
+        /// bar started on, if any. Used for `tab-auto-back-and-forth`.
+        /// Not a strong reference; it is cleared when the page is detached.
+        tab_bar_click_page: ?*adw.TabPage = null,
+
         /// The manually overridden title.
         title_override: ?[:0]const u8 = null,
 
@@ -407,6 +412,34 @@ pub const Window = extern struct {
 
     fn init(self: *Self, _: *Class) callconv(.c) void {
         gtk.Widget.initTemplate(self.as(gtk.Widget));
+
+        // Watch primary clicks on the tab bar for tab-auto-back-and-forth.
+        // This runs in the capture phase so we see which tab was selected
+        // before the tab bar handles the click. This can't be done in the
+        // blueprint because AdwTabBar treats untyped children as its start
+        // action widget.
+        {
+            const gesture = gtk.GestureClick.new();
+            gesture.as(gtk.GestureSingle).setButton(1);
+            gesture.as(gtk.EventController).setPropagationPhase(.capture);
+            _ = gtk.GestureClick.signals.pressed.connect(
+                gesture,
+                *Self,
+                tabBarPressed,
+                self,
+                .{},
+            );
+            _ = gtk.GestureClick.signals.released.connect(
+                gesture,
+                *Self,
+                tabBarReleased,
+                self,
+                .{},
+            );
+            self.private().tab_bar.as(gtk.Widget).addController(
+                gesture.as(gtk.EventController),
+            );
+        }
 
         // If our configuration is null then we get the configuration
         // from the application.
@@ -654,6 +687,36 @@ pub const Window = extern struct {
         tab_view.setSelectedPage(page);
 
         return true;
+    }
+
+    /// Returns the tab page under the given tab bar coordinates, or null
+    /// if there is no tab there or the point is over a button within the
+    /// tab (such as the close button).
+    fn tabBarPageAt(self: *Self, x: f64, y: f64) ?*adw.TabPage {
+        const priv = self.private();
+        const tab_bar = priv.tab_bar.as(gtk.Widget);
+
+        // AdwTab is private to libadwaita so we look it up by name. It
+        // is registered once any tab bar has created a tab.
+        const tab_type = gobject.typeFromName("AdwTab");
+        if (tab_type == 0) return null;
+
+        var widget = tab_bar.pick(x, y, .{}) orelse return null;
+        while (widget != tab_bar) {
+            if (gobject.ext.isA(widget, gtk.Button)) return null;
+            if (gobject.typeCheckInstanceIsA(
+                @ptrCast(widget),
+                tab_type,
+            ) != 0) {
+                var value = gobject.ext.Value.new(?*adw.TabPage);
+                defer value.unset();
+                widget.as(gobject.Object).getProperty("page", &value);
+                return gobject.ext.Value.get(&value, ?*adw.TabPage);
+            }
+            widget = widget.getParent() orelse return null;
+        }
+
+        return null;
     }
 
     /// Move the tab containing the given surface by the given amount.
@@ -1818,6 +1881,59 @@ pub const Window = extern struct {
         page.setNeedsAttention(@intFromBool(false));
     }
 
+    fn tabBarPressed(
+        gesture: *gtk.GestureClick,
+        n_press: c_int,
+        x: f64,
+        y: f64,
+        self: *Self,
+    ) callconv(.c) void {
+        // This runs in the capture phase, before the tab bar changes the
+        // selection, so we can tell whether the click started on the tab
+        // that was already selected.
+        const priv = self.private();
+        priv.tab_bar_click_page = null;
+        const config = if (priv.config) |v| v.get() else return;
+        if (!config.@"tab-auto-back-and-forth") return;
+        const page = self.tabBarPageAt(x, y) orelse return;
+        const selected = priv.tab_view.getSelectedPage();
+
+        // Rapid repeated clicks are reported as multi-presses, which the
+        // window handle the tab bar lives in turns into a titlebar
+        // double-click (typically toggling maximize). Claim the sequence so
+        // the window handle never sees it, and treat each press like a
+        // single click instead.
+        if (n_press > 1) {
+            _ = gesture.as(gtk.Gesture).setState(.claimed);
+            if (page == selected) {
+                _ = self.selectTab(.last_active);
+            } else {
+                priv.tab_view.setSelectedPage(page);
+            }
+            return;
+        }
+
+        if (page != selected) return;
+        priv.tab_bar_click_page = page;
+    }
+
+    fn tabBarReleased(
+        _: *gtk.GestureClick,
+        _: c_int,
+        x: f64,
+        y: f64,
+        self: *Self,
+    ) callconv(.c) void {
+        // If the tab bar claimed the click (e.g. to drag the tab) then
+        // our gesture is cancelled and we never get here.
+        const priv = self.private();
+        const page = priv.tab_bar_click_page orelse return;
+        priv.tab_bar_click_page = null;
+        if (self.tabBarPageAt(x, y) != page) return;
+        if (priv.tab_view.getSelectedPage() != page) return;
+        _ = self.selectTab(.last_active);
+    }
+
     fn tabViewPageAttached(
         _: *adw.TabView,
         page: *adw.TabPage,
@@ -1878,7 +1994,9 @@ pub const Window = extern struct {
         _: c_int,
         self: *Self,
     ) callconv(.c) void {
-        self.private().pageDetached(page);
+        const priv = self.private();
+        priv.pageDetached(page);
+        if (priv.tab_bar_click_page == page) priv.tab_bar_click_page = null;
 
         // We need to get the tab to disconnect the signals.
         const child = page.getChild();

@@ -1836,6 +1836,16 @@ extension TerminalController {
         }
     }
 
+    /// The tab that was selected before the current one, if it's still in this window.
+    /// `tab-auto-back-and-forth` switches to it.
+    func lastActiveTab() -> NSWindow? {
+        guard let group = window?.tabGroup,
+              let previous = Self.tabSelections.object(forKey: group)?.previous,
+              previous !== group.selectedWindow,
+              group.windows.contains(previous) else { return nil }
+        return previous
+    }
+
     func gotoLastActiveTab() -> Bool {
         guard let group = window?.tabGroup,
               let previous = Self.tabSelections.object(forKey: group)?.previous,
