@@ -1578,7 +1578,18 @@ pub const StreamHandler = struct {
             },
         };
         if (!host_valid) {
-            log.warn("OSC 7 host ({s}) must be local", .{host.bytes});
+            // Don't use a remote directory as our own. Keep it as the remote
+            // directory instead, so new tabs and splits can pass it on
+            // (see `inherit-command`).
+            log.debug("OSC 7 host ({s}) is not local, keeping it as the remote pwd", .{host.bytes});
+            var remote_arena: std.heap.ArenaAllocator = .init(self.alloc);
+            defer remote_arena.deinit();
+            const remote_path = try uri.path.toRawMaybeAlloc(remote_arena.allocator());
+            if (apprt.surface.Message.WriteReq.init(self.alloc, remote_path)) |req| {
+                self.surfaceMessageWriter(.{ .remote_pwd_change = req });
+            } else |err| {
+                log.warn("error notifying surface of remote pwd change err={}", .{err});
+            }
             return;
         }
 

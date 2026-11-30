@@ -134,6 +134,10 @@ pub const Message = union(enum) {
     /// The terminal has reported a change in the working directory.
     pwd_change: WriteReq,
 
+    /// A remote host, such as the far end of ssh, has reported its working
+    /// directory. This is not the surface's own working directory.
+    remote_pwd_change: WriteReq,
+
     /// The terminal encountered a bell character.
     ring_bell,
 
