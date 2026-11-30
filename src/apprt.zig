@@ -57,4 +57,6 @@ test {
     _ = runtime;
     _ = action;
     _ = structs;
+    // The test build doesn't use the embedded apprt, but its IPC has tests.
+    _ = @import("apprt/embedded/ipc.zig");
 }

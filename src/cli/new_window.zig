@@ -150,7 +150,13 @@ pub const Options = struct {
 /// of Ghostty if it is not already running. See the Ghostty website for
 /// information on properly configuring D-Bus activation.
 ///
-/// Only supported on GTK.
+/// On macOS, the new window is opened with AppleScript, which starts Ghostty
+/// if it isn't running. macOS may ask once for permission to control Ghostty.
+/// Only `--working-directory`, `--command` and `-e` are applied, and the
+/// command also gets the `PATH` of the `ghostty +new-window` process. `--class`
+/// and `--surface-id` are ignored.
+///
+/// Supported on GTK and macOS.
 ///
 /// Flags:
 ///

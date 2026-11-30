@@ -22,6 +22,7 @@ const CoreSurface = @import("../Surface.zig");
 const configpkg = @import("../config.zig");
 const Config = configpkg.Config;
 const String = @import("../main_c.zig").String;
+const ipc = @import("embedded/ipc.zig");
 
 const log = std.log.scoped(.embedded_window);
 
@@ -365,14 +366,14 @@ pub const App = struct {
     /// some other process that is not Ghostty) there is no full-featured apprt App
     /// to use.
     pub fn performIpc(
-        _: Allocator,
-        _: apprt.ipc.Target,
+        alloc: Allocator,
+        target: apprt.ipc.Target,
         comptime action: apprt.ipc.Action.Key,
-        _: apprt.ipc.Action.Value(action),
+        value: apprt.ipc.Action.Value(action),
     ) (Allocator.Error || apprt.ipc.Errors)!bool {
         switch (action) {
-            .new_window => return false,
-            .new_tab => return false,
+            .new_window => return try ipc.newSurface(alloc, target, .window, value.arguments),
+            .new_tab => return try ipc.newSurface(alloc, target, .tab, value.arguments),
             .toggle_quick_terminal => return false,
         }
     }
@@ -458,6 +459,19 @@ pub const Surface = struct {
     /// that getTitle works without the implementer needing to save it.
     title: ?[:0]const u8 = null,
 
+    /// The command this surface was started with instead of the default
+    /// shell, if any, and the extra environment variables it was started
+    /// with, such as the PATH that `ghostty +new-tab` passes on. New tabs
+    /// and splits run the same command with the same variables (see
+    /// `inherit-command`). Both live in `start_arena`.
+    start_command: ?[:0]const u8 = null,
+    start_env: []const EnvVar = &.{},
+    start_arena: std.heap.ArenaAllocator,
+
+    /// Memory for the options that newSurfaceOptions returns. The caller
+    /// copies them right away, so this is reset on each call.
+    options_arena: std.heap.ArenaAllocator,
+
     /// Surface initialization options.
     pub const Options = extern struct {
         /// The platform that this surface is being initialized for and
@@ -477,9 +491,8 @@ pub const Surface = struct {
         /// The working directory to load into.
         working_directory: ?[*:0]const u8 = null,
 
-        /// The command to run in the new surface. If this is set then
-        /// the "wait-after-command" option is also automatically set to true,
-        /// since this is used for scripting.
+        /// The command to run in the new surface. Set `wait_after_command`
+        /// too to keep the surface open after the command exits.
         ///
         /// This command always run in a shell (e.g. via `/bin/sh -c`),
         /// despite Ghostty allowing directly executed commands via config.
@@ -513,7 +526,12 @@ pub const Surface = struct {
             },
             .size = .{ .width = 800, .height = 600 },
             .cursor_pos = .{ .x = -1, .y = -1 },
+            .start_arena = .init(app.core_app.alloc),
+            .options_arena = .init(app.core_app.alloc),
         };
+        errdefer self.start_arena.deinit();
+        errdefer self.options_arena.deinit();
+        try self.rememberStart(opts);
 
         // Add ourselves to the list of surfaces on the app.
         try app.core_app.addSurface(self);
@@ -568,8 +586,10 @@ pub const Surface = struct {
         if (opts.command) |c_command| {
             const cmd = std.mem.sliceTo(c_command, 0);
             if (cmd.len > 0) {
+                // The caller sets wait_after_command if it wants the surface
+                // kept open. Tabs from `ghostty +new-tab` and inherited
+                // commands close when their command exits, as on GTK.
                 config.command = .{ .shell = cmd };
-                config.@"wait-after-command" = true;
             }
         }
 
@@ -631,12 +651,33 @@ pub const Surface = struct {
         }
     }
 
+    /// Keep the command and environment variables this surface was started
+    /// with, for `inherit-command`.
+    fn rememberStart(self: *Surface, opts: Options) Allocator.Error!void {
+        const alloc = self.start_arena.allocator();
+        if (opts.command) |c_command| {
+            const cmd = std.mem.sliceTo(c_command, 0);
+            if (cmd.len > 0) self.start_command = try alloc.dupeSentinel(u8, cmd, 0);
+        }
+        if (opts.env_var_count > 0) {
+            const env = try alloc.alloc(EnvVar, opts.env_var_count);
+            for (opts.env_vars.?[0..opts.env_var_count], env) |src, *dst| dst.* = .{
+                .key = try alloc.dupeSentinel(u8, std.mem.sliceTo(src.key, 0), 0),
+                .value = try alloc.dupeSentinel(u8, std.mem.sliceTo(src.value, 0), 0),
+            };
+            self.start_env = env;
+        }
+    }
+
     pub fn deinit(self: *Surface) void {
         // Shut down our inspector
         self.freeInspector();
 
         // Free our title
         if (self.title) |v| self.app.core_app.alloc.free(v);
+
+        self.start_arena.deinit();
+        self.options_arena.deinit();
 
         // Remove ourselves from the list of known surfaces in the app.
         self.app.core_app.deleteSurface(self);
@@ -1192,7 +1233,7 @@ pub const Surface = struct {
         };
     }
 
-    pub fn newSurfaceOptions(self: *const Surface, context: apprt.surface.NewSurfaceContext) apprt.Surface.Options {
+    pub fn newSurfaceOptions(self: *Surface, context: apprt.surface.NewSurfaceContext) apprt.Surface.Options {
         const font_size: f32 = font_size: {
             if (!self.app.config.@"window-inherit-font-size") break :font_size 0;
             break :font_size self.core_surface.font_size.points;
@@ -1205,11 +1246,47 @@ pub const Surface = struct {
             break :wd self.app.core_app.alloc.dupeSentinel(u8, cwd, 0) catch null;
         };
 
+        _ = self.options_arena.reset(.retain_capacity);
+        const inherited = self.inheritedCommand(context) catch |err| inherited: {
+            log.warn("unable to inherit the command err={}", .{err});
+            break :inherited null;
+        };
+
         return .{
             .font_size = font_size,
             .working_directory = working_directory,
+            .command = if (inherited) |v| v.command else null,
+            .env_vars = if (inherited) |v| v.env.ptr else null,
+            .env_var_count = if (inherited) |v| v.env.len else 0,
             .context = context,
         };
+    }
+
+    /// The command and environment variables for a new surface that runs
+    /// this surface's command again (see `inherit-command`), or null if it
+    /// shouldn't. The environment lives in `options_arena`.
+    fn inheritedCommand(
+        self: *Surface,
+        context: apprt.surface.NewSurfaceContext,
+    ) Allocator.Error!?struct { command: [*:0]const u8, env: []EnvVar } {
+        const command = self.start_command orelse return null;
+        if (!apprt.surface.shouldInheritCommand(context, &self.app.config, &self.core_surface)) return null;
+
+        const alloc = self.options_arena.allocator();
+        const keys = apprt.surface.inherited_env;
+        var env: std.ArrayList(EnvVar) = .empty;
+        for (self.start_env) |v| {
+            // This surface may have inherited its own command. Its parent's
+            // values don't apply to the new surface.
+            const key = std.mem.sliceTo(v.key, 0);
+            if (std.mem.eql(u8, key, keys.inherited) or std.mem.eql(u8, key, keys.remote_pwd)) continue;
+            try env.append(alloc, v);
+        }
+        try env.append(alloc, .{ .key = keys.inherited, .value = "1" });
+        if (self.core_surface.remote_pwd) |pwd| {
+            try env.append(alloc, .{ .key = keys.remote_pwd, .value = try alloc.dupeSentinel(u8, pwd, 0) });
+        }
+        return .{ .command = command.ptr, .env = env.items };
     }
 
     pub fn defaultTermioEnv(self: *const Surface) !std.process.Environ.Map {

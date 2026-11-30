@@ -759,6 +759,15 @@ pub const Surface = extern struct {
             pub const none: @This() = .{};
         } = .none,
 
+        /// True when this surface took its command from its parent
+        /// (`inherit-command`). initSurface then tells the command so
+        /// through its environment.
+        inherited: bool = false,
+
+        /// The parent's remote working directory when this surface inherited
+        /// its command, if the parent had one.
+        inherited_remote_pwd: ?[:0]const u8 = null,
+
         pub var offset: c_int = 0;
     };
 
@@ -825,6 +834,32 @@ pub const Surface = extern struct {
                     self.as(gobject.Object).notifyByPspec(properties.pwd.impl.param_spec);
                 }
             }
+
+            if (apprt.surface.shouldInheritCommand(context, config_obj.get(), parent)) {
+                self.inheritCommand(parent);
+            }
+        }
+    }
+
+    /// Run the parent's command in this surface, for `inherit-command`.
+    /// Only a command the parent was started with counts, not the default
+    /// shell.
+    fn inheritCommand(self: *Self, parent: *CoreSurface) void {
+        const priv = self.private();
+        if (priv.overrides.command != null) return;
+
+        const parent_priv = parent.rt_surface.surface.private();
+        const command = parent_priv.overrides.command orelse return;
+
+        const alloc = Application.default().allocator();
+        priv.overrides.command = command.clone(alloc) catch |err| {
+            log.warn("unable to inherit the parent's command err={}", .{err});
+            return;
+        };
+        priv.overrides.shell_integration = parent_priv.overrides.shell_integration;
+        priv.inherited = true;
+        if (parent.remote_pwd) |pwd| {
+            priv.inherited_remote_pwd = alloc.dupeSentinel(u8, pwd, 0) catch null;
         }
     }
 
@@ -2014,6 +2049,10 @@ pub const Surface = extern struct {
         if (priv.overrides.working_directory) |wd| {
             alloc.free(wd);
             priv.overrides.working_directory = null;
+        }
+        if (priv.inherited_remote_pwd) |v| {
+            alloc.free(v);
+            priv.inherited_remote_pwd = null;
         }
 
         // Clean up key sequence and key table state
@@ -3582,6 +3621,7 @@ pub const Surface = extern struct {
             priv.overrides.command,
             priv.overrides.shell_integration,
         );
+        if (priv.inherited) try apprt.surface.addInheritedEnv(&config, priv.inherited_remote_pwd);
         if (priv.overrides.working_directory) |wd| {
             const config_alloc = config.arenaAlloc();
             var wd_val: configpkg.WorkingDirectory = .{ .path = try config_alloc.dupe(u8, wd) };
