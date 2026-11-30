@@ -2098,6 +2098,25 @@ keybind: Keybinds = .{},
 /// working directory will be used (the `working-directory` option).
 @"split-inherit-working-directory": bool = true,
 
+/// If true, a new tab or split runs the same command as the tab or split it
+/// was opened from, instead of the default shell. This only happens when the
+/// parent was started with a command of its own, such as with `-e`, and that
+/// command is still running. New windows always start the default shell.
+///
+/// The new tab or split also gets these environment variables:
+///
+///   * `GHOSTTY_INHERITED=1`
+///   * `GHOSTTY_INHERITED_REMOTE_PWD`: the last directory that a remote
+///     host reported with OSC 7 in the parent, if any. Ghostty doesn't use a
+///     remote directory as the surface's own working directory, but keeps it
+///     for this.
+///
+/// This lets a command such as an ssh wrapper open the new tab on the same
+/// host, in the same directory.
+///
+/// Only supported on GTK.
+@"inherit-command": bool = false,
+
 /// If true, new windows and tabs will inherit the font size of the previously
 /// focused window. If no window was previously focused, the default font size
 /// will be used. If this is false, the default font size specified in the

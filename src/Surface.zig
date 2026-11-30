@@ -156,6 +156,12 @@ config_conditional_state: configpkg.ConditionalState,
 /// This is used to determine if we need to confirm, hold open, etc.
 child_exited: bool = false,
 
+/// The last directory a remote host reported with OSC 7, such as the shell
+/// at the far end of ssh. It is not our working directory. New tabs and
+/// splits that inherit our command get it (see `inherit-command`).
+/// A local OSC 7 clears it, since the remote shell is gone by then.
+remote_pwd: ?[:0]const u8 = null,
+
 /// We maintain our focus state and assume we're focused by default.
 /// If we're not initially focused then apprts can call focusCallback
 /// to let us know.
@@ -874,6 +880,7 @@ pub fn deinit(self: *Surface) void {
     if (self.renderer_state.preedit) |p| self.alloc.free(p.codepoints);
     self.alloc.destroy(self.renderer_state.mutex);
     self.config.deinit();
+    if (self.remote_pwd) |v| self.alloc.free(v);
 
     log.info("surface closed id={x}", .{self.id});
 }
@@ -1120,8 +1127,20 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             },
         },
 
+        .remote_pwd_change => |w| {
+            defer w.deinit();
+            const str = try self.alloc.dupeSentinel(u8, w.slice(), 0);
+            if (self.remote_pwd) |old| self.alloc.free(old);
+            self.remote_pwd = str;
+        },
+
         .pwd_change => |w| {
             defer w.deinit();
+
+            if (self.remote_pwd) |old| {
+                self.alloc.free(old);
+                self.remote_pwd = null;
+            }
 
             var stack_buf: [256]u8 = undefined;
             var stack: std.heap.BufferFirstAllocator = .init(&stack_buf, self.alloc);
