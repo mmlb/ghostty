@@ -271,6 +271,14 @@ extension Ghostty {
             return v
         }
 
+        var tabAutoBackAndForth: Bool {
+            guard let config = self.config else { return false }
+            var v = false
+            let key = "tab-auto-back-and-forth"
+            _ = ghostty_config_get(config, &v, key, UInt(key.lengthOfBytes(using: .utf8)))
+            return v
+        }
+
         var dragHandle: DragHandle {
             let defaultValue = DragHandle.auto
             guard let config = self.config else { return defaultValue }

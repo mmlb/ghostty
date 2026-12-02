@@ -189,7 +189,9 @@ class TerminalWindow: NSWindow {
             return
         }
 
+        let backAndForth = backAndForthClick(event)
         super.sendEvent(event)
+        if let backAndForth { finishBackAndForth(backAndForth) }
     }
 
     override func close() {
@@ -200,6 +202,7 @@ class TerminalWindow: NSWindow {
 
     override func becomeKey() {
         super.becomeKey()
+        lastBecameKey = ProcessInfo.processInfo.systemUptime
         resetZoomTabButton.contentTintColor = .controlAccentColor
     }
 
@@ -270,6 +273,55 @@ class TerminalWindow: NSWindow {
         }
 
         super.removeTitlebarAccessoryViewController(at: index)
+    }
+
+    // MARK: Last active tab
+
+    /// When this window last became key, in seconds since boot. Each tab is its own window, so this
+    /// tells which tab was active most recently.
+    private(set) var lastBecameKey: TimeInterval = 0
+
+    /// The tab other than `selected` that was active most recently, for the `last_active_tab` action and
+    /// `tab-auto-back-and-forth`.
+    static func lastActiveTab(in windows: [NSWindow], excluding selected: NSWindow) -> NSWindow? {
+        windows
+            .compactMap { $0 as? TerminalWindow }
+            .filter { $0 !== selected && $0.lastBecameKey > 0 }
+            .max { $0.lastBecameKey < $1.lastBecameKey }
+    }
+
+    /// A click on the selected tab, for `tab-auto-back-and-forth`: the tab to switch back to, and the
+    /// tabs as they were when the click started.
+    private struct BackAndForthClick {
+        let selected: NSWindow
+        let previous: NSWindow
+        let tabs: [NSWindow]
+    }
+
+    /// With `tab-auto-back-and-forth`, a click on the selected tab switches to the previously active tab.
+    /// This returns the click to finish, or nil if the event isn't one.
+    private func backAndForthClick(_ event: NSEvent) -> BackAndForthClick? {
+        guard event.type == .leftMouseDown,
+              event.clickCount == 1,
+              (NSApp.delegate as? AppDelegate)?.ghostty.config.tabAutoBackAndForth == true,
+              let tabbedWindows,
+              let selected = tabGroup?.selectedWindow,
+              let tabIndex = self.tabIndex(atScreenPoint: convertPoint(toScreen: event.locationInWindow)),
+              tabbedWindows[safe: tabIndex] === selected,
+              let previous = Self.lastActiveTab(in: tabbedWindows, excluding: selected)
+        else { return nil }
+        return .init(selected: selected, previous: previous, tabs: tabbedWindows)
+    }
+
+    /// Switch to the previous tab once AppKit has handled the click. AppKit tracks a click on a tab until the
+    /// button is released, so this runs on release, as on GTK. If the tabs or the selection changed, the
+    /// click was a drag, such as moving the tab, so it does nothing.
+    private func finishBackAndForth(_ click: BackAndForthClick) {
+        guard tabGroup?.selectedWindow === click.selected,
+              let tabbedWindows,
+              tabbedWindows.elementsEqual(click.tabs, by: ===)
+        else { return }
+        click.previous.makeKeyAndOrderFront(nil)
     }
 
     // MARK: Tab Bar

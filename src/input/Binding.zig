@@ -570,8 +570,6 @@ pub const Action = union(enum) {
 
     /// Go to the previously active tab. Repeating this action alternates
     /// between the two most recently active tabs.
-    ///
-    /// Currently only supported on Linux (GTK).
     last_active_tab,
 
     /// Go to the tab with the specific index, starting from 1.

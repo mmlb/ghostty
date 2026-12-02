@@ -2336,7 +2336,8 @@ keybind: Keybinds = .{},
 /// to the previously selected tab. This is similar to i3/sway's
 /// `workspace_auto_back_and_forth` option.
 ///
-/// Currently only supported on Linux (GTK).
+/// The switch happens when the click is released. Dragging the tab, such as
+/// to move it, doesn't switch.
 @"tab-auto-back-and-forth": bool = false,
 
 /// Whether to show the tab bar.

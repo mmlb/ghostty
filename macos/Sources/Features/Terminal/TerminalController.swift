@@ -1652,6 +1652,10 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 }
             } else if tabIndex == GHOSTTY_GOTO_TAB_LAST.rawValue {
                 finalIndex = tabbedWindows.count - 1
+            } else if tabIndex == GHOSTTY_GOTO_TAB_LAST_ACTIVE.rawValue {
+                guard let previous = TerminalWindow.lastActiveTab(in: tabbedWindows, excluding: selectedWindow),
+                      let previousIndex = tabbedWindows.firstIndex(of: previous) else { return }
+                finalIndex = previousIndex
             } else {
                 return
             }
