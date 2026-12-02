@@ -2114,7 +2114,8 @@ keybind: Keybinds = .{},
 /// This lets a command such as an ssh wrapper open the new tab on the same
 /// host, in the same directory.
 ///
-/// Only supported on GTK.
+/// On macOS, the new tab or split also gets the environment variables its
+/// parent was started with, such as the `PATH` from `ghostty +new-tab`.
 @"inherit-command": bool = false,
 
 /// If true, new windows and tabs will inherit the font size of the previously

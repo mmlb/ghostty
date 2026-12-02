@@ -225,6 +225,49 @@ pub fn shouldInheritWorkingDirectory(context: NewSurfaceContext, config: *const 
     };
 }
 
+/// For `inherit-command`: whether a new surface should run the command its
+/// parent was started with. Only new tabs and splits do, never new windows,
+/// and only while the parent's command still runs. Each apprt keeps track of
+/// whether the parent was started with a command of its own.
+pub fn shouldInheritCommand(
+    context: NewSurfaceContext,
+    config: *const Config,
+    parent: *const Surface,
+) bool {
+    return context != .window and
+        config.@"inherit-command" and
+        !parent.child_exited;
+}
+
+/// The environment variables that tell an inherited command it was inherited
+/// (see `inherit-command`).
+pub const inherited_env = struct {
+    /// Always set to "1".
+    pub const inherited = "GHOSTTY_INHERITED";
+
+    /// The parent's last remote working directory, if it had one.
+    pub const remote_pwd = "GHOSTTY_INHERITED_REMOTE_PWD";
+};
+
+/// Add the `inherited_env` variables to a surface's config.
+pub fn addInheritedEnv(
+    config: *Config,
+    remote_pwd: ?[:0]const u8,
+) Allocator.Error!void {
+    const alloc = config.arenaAlloc();
+    // The config is a shallow clone that shares its env map with the
+    // original, so copy the map before adding to it.
+    config.env = try config.env.clone(alloc);
+    try config.env.map.put(alloc, inherited_env.inherited, "1");
+    if (remote_pwd) |pwd| {
+        try config.env.map.put(
+            alloc,
+            inherited_env.remote_pwd,
+            try alloc.dupeSentinel(u8, pwd, 0),
+        );
+    }
+}
+
 /// Returns a new config for a surface for the given app that should be
 /// used for any new surfaces. The resulting config should be deinitialized
 /// after the surface is initialized.
@@ -250,6 +293,27 @@ pub fn newConfig(
     }
 
     return copy;
+}
+
+test "inherited env" {
+    const testing = std.testing;
+
+    var original = try Config.default(testing.allocator);
+    defer original.deinit();
+
+    var config = original.shallowClone(testing.allocator);
+    defer config.deinit();
+
+    try addInheritedEnv(&config, "/srv/app");
+    try testing.expectEqualStrings("1", config.env.map.get("GHOSTTY_INHERITED").?);
+    try testing.expectEqualStrings("/srv/app", config.env.map.get("GHOSTTY_INHERITED_REMOTE_PWD").?);
+    // The original config must not change.
+    try testing.expectEqual(0, original.env.count());
+
+    var no_pwd = original.shallowClone(testing.allocator);
+    defer no_pwd.deinit();
+    try addInheritedEnv(&no_pwd, null);
+    try testing.expect(no_pwd.env.map.get("GHOSTTY_INHERITED_REMOTE_PWD") == null);
 }
 
 test "DesktopNotification init" {
