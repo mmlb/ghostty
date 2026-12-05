@@ -259,6 +259,13 @@ pub const Window = extern struct {
         /// Binding group for our active tab.
         tab_bindings: *gobject.BindingGroup,
 
+        /// The view owns the selected page until page-detached. We keep a
+        /// reference to the previous page until it is replaced or detached,
+        /// and to the page it replaced so that a detach can undo the step.
+        selected_page: ?*adw.TabPage = null,
+        previous_page: ?*adw.TabPage = null,
+        displaced_page: ?*adw.TabPage = null,
+
         /// The configuration that this surface is using.
         config: ?*Config = null,
 
@@ -302,6 +309,52 @@ pub const Window = extern struct {
         toast_overlay: *adw.ToastOverlay,
 
         pub var offset: c_int = 0;
+
+        fn setPageRef(slot: *?*adw.TabPage, page: ?*adw.TabPage) void {
+            if (page) |p| _ = p.ref();
+            const old = slot.*;
+            slot.* = page;
+            if (old) |p| p.unref();
+        }
+
+        fn clearPageRefs(priv: *Private) void {
+            setPageRef(&priv.previous_page, null);
+            setPageRef(&priv.displaced_page, null);
+        }
+
+        fn selectPage(priv: *Private, page: *adw.TabPage) void {
+            if (priv.selected_page == page) return;
+            if (priv.selected_page) |old| {
+                setPageRef(&priv.displaced_page, priv.previous_page);
+                setPageRef(&priv.previous_page, old);
+            } else {
+                setPageRef(&priv.displaced_page, null);
+                if (priv.previous_page == page) setPageRef(&priv.previous_page, null);
+            }
+            priv.selected_page = page;
+        }
+
+        /// Forget a page we are about to close, before a neighbor is selected.
+        fn forgetPage(priv: *Private, page: *adw.TabPage) void {
+            if (priv.selected_page == page) priv.selected_page = null;
+            if (priv.previous_page == page) setPageRef(&priv.previous_page, null);
+        }
+
+        /// libadwaita selects a neighbor before it detaches the selected page
+        /// (moving it to another window or dragging it out), so the detached
+        /// page has just replaced the previous page. Undo that step. Pages we
+        /// close are forgotten before the detach and never reach this branch.
+        fn pageDetached(priv: *Private, page: *adw.TabPage) void {
+            if (priv.previous_page == page) {
+                const displaced = priv.displaced_page;
+                setPageRef(
+                    &priv.previous_page,
+                    if (displaced != priv.selected_page) displaced else null,
+                );
+            }
+            if (priv.selected_page == page) priv.selected_page = null;
+            setPageRef(&priv.displaced_page, null);
+        }
     };
 
     pub fn new(
@@ -518,6 +571,7 @@ pub const Window = extern struct {
         previous,
         next,
         last,
+        last_active,
         n: usize,
     };
 
@@ -546,6 +600,12 @@ pub const Window = extern struct {
                 0,
 
             .last => total - 1,
+
+            .last_active => last_active: {
+                const page = priv.previous_page orelse return false;
+                if (ext.getAncestor(adw.TabView, page.getChild()) != tab_view) return false;
+                break :last_active tab_view.getPagePosition(page);
+            },
 
             .n => |v| n: {
                 // 1-indexed
@@ -1434,6 +1494,7 @@ pub const Window = extern struct {
         }
 
         priv.command_palette.deinit();
+        priv.clearPageRefs();
 
         if (priv.config) |v| {
             v.unref();
@@ -1455,6 +1516,8 @@ pub const Window = extern struct {
 
     fn finalize(self: *Self) callconv(.c) void {
         const priv = self.private();
+        // Disposing the tab view can select pages after dispose cleared these.
+        priv.clearPageRefs();
         priv.tab_bindings.unref();
         priv.winproto.deinit();
         if (priv.title_override) |v| glib.free(@ptrCast(@constCast(v)));
@@ -1641,6 +1704,12 @@ pub const Window = extern struct {
             log.warn("close confirmation called for non-existent page", .{});
             return;
         };
+
+        // Selecting a neighbor before closing must not remember the closing page.
+        if (ext.getAncestor(Self, tab_view.as(gtk.Widget))) |window| {
+            window.private().forgetPage(page);
+        }
+
         tab_view.closePageFinish(page, @intFromBool(true));
     }
 
@@ -1671,6 +1740,8 @@ pub const Window = extern struct {
         // If the tab says it doesn't need confirmation then we go ahead
         // and close immediately.
         if (!tab.getNeedsConfirmQuit()) {
+            // Selecting a neighbor before closing must not remember the closing page.
+            priv.forgetPage(page);
             priv.tab_view.closePageFinish(page, @intFromBool(true));
             return @intFromBool(true);
         }
@@ -1709,6 +1780,7 @@ pub const Window = extern struct {
 
         // Get our current page which MUST be a Tab object.
         const page = priv.tab_view.getSelectedPage() orelse return;
+        priv.selectPage(page);
         const child = page.getChild();
         assert(gobject.ext.isA(child, Tab));
 
@@ -1781,6 +1853,8 @@ pub const Window = extern struct {
         _: c_int,
         self: *Self,
     ) callconv(.c) void {
+        self.private().pageDetached(page);
+
         // We need to get the tab to disconnect the signals.
         const child = page.getChild();
         const tab = gobject.ext.cast(Tab, child) orelse return;
